@@ -240,6 +240,8 @@ func (h *Hub) onStreamStarted(c *conn, m *Message) {
 		}
 		h.notifyStreamState(st, "pushing", "")
 		h.emitEvent(streamEvent{pushing: true, deviceID: c.deviceID, app: st.app, stream: st.stream})
+		/* 推流就绪即录制：无 AI 观看者时也要让设备开始检测（事件落库）。 */
+		h.streamSyncAI(st)
 		slog.Info("流推流就绪", "app", st.app, "stream", st.stream, "device", c.deviceID)
 	} else {
 		st.state = StateIdle
@@ -265,8 +267,10 @@ func (h *Hub) onStreamStopped(c *conn, m *Message) {
 	st.state = StateIdle
 	st.idleDeadline = time.Time{}
 	st.startDeadline = time.Time{}
-	st.aiSent = false
 	h.notifyStreamState(st, "idle", "")
+	/* 停推后按需关闭设备检测（无观看者时）；aiSent 由 streamSyncAI 归位，
+	 * 下次推流就绪再按录制/观看状态重发。 */
+	h.streamSyncAI(st)
 	slog.Info("流已停推", "app", st.app, "stream", st.stream)
 	h.emitEvent(streamEvent{pushing: false, deviceID: c.deviceID, app: st.app, stream: st.stream})
 	if h.countWatchersLocked(st.app, st.stream) > 0 {
@@ -280,13 +284,25 @@ func (h *Hub) onAIDetect(c *conn, m *Message) {
 	if !h.opts.AIDetectEnable || len(m.Payload) == 0 {
 		return
 	}
-	obj := cloneObject(m.Payload)
-	if obj == nil {
-		return
-	}
 	stream := PayloadString(m.Payload, "stream")
 	st := h.deviceFindStream(c, stream)
-	if st == nil || h.countAIViewersLocked(st.app, st.stream) == 0 {
+	if st == nil {
+		return
+	}
+	aiViewers := h.countAIViewersLocked(st.app, st.stream)
+	recording := h.recordingActiveLocked(st)
+	if aiViewers == 0 && !recording {
+		return
+	}
+	if recording {
+		/* 录制中：检测帧异步入录像事件库（录制事件协程串行写，不阻塞信令读循环）。 */
+		h.emitDetect(c.deviceID, st.app, st.stream, m.Payload)
+	}
+	if aiViewers == 0 {
+		return
+	}
+	obj := cloneObject(m.Payload)
+	if obj == nil {
 		return
 	}
 	obj["app"] = st.app

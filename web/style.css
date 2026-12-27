@@ -283,6 +283,50 @@
     white-space: nowrap;
   }
 
+  /* 回放事件时间轴：色条 = 有 AI 事件的时段（颜色按类别），白线 = 播放进度 */
+  .replay-timeline {
+    position: relative;
+    flex: 1 1 90px;
+    min-width: 72px;
+    height: 14px;
+    border: 1px solid var(--line-strong);
+    border-radius: 7px;
+    background: var(--surface-2);
+    overflow: hidden;
+  }
+
+  .replay-timeline.hidden { display: none; }
+
+  .replay-timeline .evt-seg {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    min-width: 3px;
+    border-radius: 3px;
+    opacity: .85;
+    cursor: pointer;
+  }
+
+  .replay-timeline .evt-seg:hover { opacity: 1; }
+
+  .replay-timeline .evt-playhead {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    background: #fff;
+    box-shadow: 0 0 4px rgba(255, 255, 255, .7);
+    pointer-events: none;
+  }
+
+  .replay-event-info {
+    color: var(--muted);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .replay-event-info.has-events { color: var(--warning); }
+
   .toolbar-actions {
     display: flex;
     gap: 8px;

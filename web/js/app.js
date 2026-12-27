@@ -384,8 +384,11 @@ function setMuteUi(muted) {
 
 const playback = new PlaybackController({
   video: $('v'),
+  canvas: $('c'),
   daySelect: $('replayDay'),
   statusEl: $('replayStatus'),
+  timelineEl: $('replayTimeline'),
+  eventInfoEl: $('replayEventInfo'),
   getChannel: () => {
     const cur = currentStream();
     return cur ? cur.stream : '';
@@ -445,7 +448,8 @@ function setViewMode(mode) {
   $('modeLive').setAttribute('aria-selected', String(!replay));
   $('modeReplay').setAttribute('aria-selected', String(replay));
   $('replayBar').classList.toggle('hidden', !replay);
-  $('c').style.display = replay ? 'none' : '';
+  /* canvas 两种模式都显示：实时叠实时检测框，回放叠录像中的检测框。 */
+  $('c').style.display = '';
   $('liveBadge').classList.remove('visible');
 
   if (replay) {

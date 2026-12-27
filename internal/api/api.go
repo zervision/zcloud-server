@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
 	"time"
 
@@ -44,6 +45,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/streams", s.handleStreams)
 	mux.HandleFunc("GET /api/records", s.handleRecords)
+	mux.HandleFunc("GET /api/records/events", s.handleRecordEvents)
 	mux.HandleFunc("GET /api/records/{id}/playlist", s.handleRecordPlaylist)
 	mux.HandleFunc("POST /api/control", s.handleControl)
 	mux.HandleFunc("GET /api/turn", s.handleTurn)
@@ -129,6 +131,18 @@ type recordItem struct {
 	Bytes       int64  `json:"bytes"`
 	Playable    bool   `json:"playable"`
 	PlaylistURL string `json:"playlistUrl,omitempty"`
+	// 事件标记：该段录像时段内是否发生过 AI 事件（目标框入库的检测帧）。
+	HasEvents  bool   `json:"hasEvents"`
+	EventTypes uint32 `json:"eventTypes"` // 类别位图：1=人 2=车 4=宠物 8=其它
+	EventCount int    `json:"eventCount"`
+}
+
+// recordEventItem 是 /api/records/events 的单条事件（objs 与 ai.detect 的 objs 同构）。
+type recordEventItem struct {
+	Ts    int64           `json:"ts"`    // UTC 毫秒
+	Type  uint32          `json:"type"`  // 类别位图：1=人 2=车 4=宠物 8=其它
+	Score float64         `json:"score"` // 本帧最高置信度
+	Objs  json.RawMessage `json:"objs"`  // [{"cls","s","x","y","bw","bh"}] 归一化 0..1
 }
 
 func formatName(format int) string {
@@ -233,12 +247,95 @@ func (s *Server) handleRecords(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, item)
 	}
+	// 给每段录像标事件（hasEvents/eventTypes/eventCount）：一次时间轴汇总按桶映射到段，
+	// 汇总失败只记日志，不影响录像列表本身。
+	if len(items) > 0 {
+		bucketMs := int64(10000)
+		if span := end - start; span/bucketMs > 8000 {
+			bucketMs = (span + 7999) / 8000
+		}
+		if buckets, err := s.media.RecordEventSummary(ctx, channel, start, end, bucketMs); err != nil {
+			slog.Warn("录像事件汇总失败", "channel", channel, "err", err)
+		} else {
+			for i := range items {
+				it := &items[i]
+				lo := sort.Search(len(buckets), func(k int) bool {
+					return buckets[k].T >= it.StartMs
+				})
+				for k := lo; k < len(buckets) && buckets[k].T < it.EndMs; k++ {
+					it.EventCount += buckets[k].N
+					it.EventTypes |= buckets[k].Type
+				}
+				it.HasEvents = it.EventCount > 0
+			}
+		}
+	}
 	writeOK(w, map[string]any{
 		"channel": channel,
 		"startMs": start,
 		"endMs":   end,
 		"total":   len(items),
 		"items":   items,
+	})
+}
+
+// handleRecordEvents 返回 [start, end] 内的检测事件（含目标框），回放页按录像段取用：
+// 以 clip.startMs + video.currentTime 将事件时间映射到画面，叠加目标框与时间轴刻度。
+func (s *Server) handleRecordEvents(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	channel := q.Get("channel")
+	if channel == "" {
+		writeErr(w, http.StatusBadRequest, "channel 必填")
+		return
+	}
+	if !validChannel(channel) {
+		writeErr(w, http.StatusBadRequest, "channel 含非法字符")
+		return
+	}
+	start, err := strconv.ParseInt(q.Get("start"), 10, 64)
+	if err != nil || start <= 0 {
+		writeErr(w, http.StatusBadRequest, "start 非法")
+		return
+	}
+	end, err := strconv.ParseInt(q.Get("end"), 10, 64)
+	if err != nil || end <= start || end-start > maxQueryRangeMs {
+		writeErr(w, http.StatusBadRequest, "end 非法或跨度超限")
+		return
+	}
+	limit := 1024
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			writeErr(w, http.StatusBadRequest, "limit 非法")
+			return
+		}
+		if n < limit {
+			limit = n
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	evs, truncated, err := s.media.RecordEvents(ctx, channel, start, end, limit)
+	if err != nil {
+		slog.Warn("事件查询失败", "channel", channel, "err", err)
+		writeErr(w, http.StatusBadGateway, "事件查询失败: "+err.Error())
+		return
+	}
+	items := make([]recordEventItem, 0, len(evs))
+	for _, e := range evs {
+		objs := e.Boxes
+		if len(objs) == 0 {
+			objs = json.RawMessage("[]")
+		}
+		items = append(items, recordEventItem{Ts: e.UtcMs, Type: e.Type, Score: e.Score, Objs: objs})
+	}
+	writeOK(w, map[string]any{
+		"channel":   channel,
+		"startMs":   start,
+		"endMs":     end,
+		"total":     len(items),
+		"truncated": truncated,
+		"events":    items,
 	})
 }
 

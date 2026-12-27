@@ -2,6 +2,7 @@ package media
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"sync"
 	"time"
@@ -34,6 +35,7 @@ func NewRecorder(client *Client, format int) *Recorder {
 }
 
 var _ signaling.RecorderHook = (*Recorder)(nil)
+var _ signaling.DetectRecorderHook = (*Recorder)(nil)
 
 // StreamPushing 某路流开始推流：该通道首个流上线时启动录制任务。
 func (r *Recorder) StreamPushing(deviceID, app, stream string) {
@@ -73,4 +75,43 @@ func (r *Recorder) StreamIdle(deviceID, app, stream string) {
 		return
 	}
 	slog.Info("云端录制已停止", "channel", stream, "device", deviceID, "app", app)
+}
+
+// StreamDetect 实现 signaling.DetectRecorderHook：录制期间把设备 ai.detect 的检测帧
+// 写入媒体引擎的录像事件库。时间戳取 payload 的 ts_ms（UTC 毫秒，与录像对象同一
+// 时间轴），旧设备只有 pts_ms 时回退用它，都没有取当前时间。
+// Hub 录制事件协程串行回调，此处同步走本地 HTTP（2s 超时）。
+func (r *Recorder) StreamDetect(deviceID, app, stream string, payload json.RawMessage) {
+	var det struct {
+		TsMs  int64           `json:"ts_ms"`
+		PtsMs int64           `json:"pts_ms"`
+		Objs  json.RawMessage `json:"objs"`
+	}
+	if err := json.Unmarshal(payload, &det); err != nil {
+		return
+	}
+	var objs []struct {
+		S float64 `json:"s"`
+	}
+	if len(det.Objs) == 0 || json.Unmarshal(det.Objs, &objs) != nil || len(objs) == 0 {
+		return
+	}
+	ts := det.TsMs
+	if ts <= 0 {
+		ts = det.PtsMs
+	}
+	if ts <= 0 {
+		ts = time.Now().UnixMilli()
+	}
+	best := 0.0
+	for _, o := range objs {
+		if o.S > best {
+			best = o.S
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := r.client.RecordEventAdd(ctx, stream, ts, best, det.Objs); err != nil {
+		slog.Warn("检测事件落事件库失败", "channel", stream, "device", deviceID, "err", err)
+	}
 }

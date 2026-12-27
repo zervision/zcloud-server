@@ -69,6 +69,13 @@ type RecorderHook interface {
 	StreamIdle(deviceID, app, stream string)
 }
 
+// DetectRecorderHook 是 RecorderHook 的可选扩展：云端录制期间把设备检测帧
+// 写进录像事件库（与录像段按 channel+时间关联，回放可叠加目标框/标事件时段）。
+// Recorder 未实现该接口时检测事件只走实时观看链路，不入库。
+type DetectRecorderHook interface {
+	StreamDetect(deviceID, app, stream string, payload json.RawMessage)
+}
+
 // Options 是 Hub 的运行参数。
 type Options struct {
 	HeartbeatSec        int
@@ -156,6 +163,7 @@ type streamEvent struct {
 	deviceID string
 	app      string
 	stream   string
+	detect   json.RawMessage // 非空表示检测事件（ai.detect payload）
 }
 
 // Hub 是信令服务核心：连接表 / 流表 / 在途控制请求全部由 mu 保护。
@@ -487,6 +495,12 @@ func (h *Hub) eventLoop() {
 			if h.opts.Recorder == nil {
 				continue
 			}
+			if len(ev.detect) > 0 {
+				if dr, ok := h.opts.Recorder.(DetectRecorderHook); ok {
+					dr.StreamDetect(ev.deviceID, ev.app, ev.stream, ev.detect)
+				}
+				continue
+			}
 			if ev.pushing {
 				h.opts.Recorder.StreamPushing(ev.deviceID, ev.app, ev.stream)
 			} else {
@@ -504,6 +518,18 @@ func (h *Hub) emitEvent(ev streamEvent) {
 	case h.events <- ev:
 	default:
 		slog.Warn("录制事件队列已满，丢弃", "app", ev.app, "stream", ev.stream)
+	}
+}
+
+// emitDetect 把一帧检测事件交给录制事件协程（串行写事件库；队列满丢弃）。
+func (h *Hub) emitDetect(deviceID, app, stream string, payload json.RawMessage) {
+	if h.opts.Recorder == nil {
+		return
+	}
+	select {
+	case h.events <- streamEvent{deviceID: deviceID, app: app, stream: stream, detect: payload}:
+	default:
+		slog.Warn("录制事件队列已满，丢弃检测事件", "app", app, "stream", stream)
 	}
 }
 
@@ -625,6 +651,12 @@ func (h *Hub) notifyStreamState(st *streamSlot, state, errMsg string) {
 	}
 }
 
+// recordingActiveLocked 流正在推流且云端自动录制开启：录制期间 AI 检测要保持开启，
+// 检测帧落事件库（与录像段同一时间轴）。
+func (h *Hub) recordingActiveLocked(st *streamSlot) bool {
+	return h.opts.Recorder != nil && st != nil && st.state == StatePushing
+}
+
 // shouldKeepPushingLocked 判断流是否应保持推流：有人在看，或开启常驻推流（连续录制）。
 func (h *Hub) shouldKeepPushingLocked(st *streamSlot) bool {
 	if st == nil {
@@ -642,6 +674,8 @@ func (h *Hub) streamSendStart(st *streamSlot) {
 		return
 	}
 	whipURL := h.buildMediaURL(st.dev, false, st.app, st.stream)
+	// stream.start 的 aiDetect 仍按 AI 观看者（协议语义不变）；录制期间保持检测开启
+	// 走 streamSyncAI 的 ai.subscribe（推流就绪后下发）。
 	ai := h.opts.AIDetectEnable && h.countAIViewersLocked(st.app, st.stream) > 0
 	reason := "viewer"
 	if h.countWatchersLocked(st.app, st.stream) == 0 && h.opts.AlwaysPush {
@@ -682,12 +716,14 @@ func (h *Hub) streamSendStop(st *streamSlot) {
 	slog.Info("下发空闲停推", "app", st.app, "stream", st.stream)
 }
 
-// streamSyncAI 同步设备侧检测框开关：有 AI 订阅者且设备支持才开启。
+// streamSyncAI 同步设备侧检测框开关：有 AI 订阅者，或正在云端录制（事件落库）且
+// 设备支持时开启。
 func (h *Hub) streamSyncAI(st *streamSlot) {
 	if st == nil || st.dev == nil {
 		return
 	}
-	want := h.opts.AIDetectEnable && st.aiCapable && h.countAIViewersLocked(st.app, st.stream) > 0
+	want := h.opts.AIDetectEnable && st.aiCapable &&
+		(h.countAIViewersLocked(st.app, st.stream) > 0 || h.recordingActiveLocked(st))
 	if st.aiSent == want {
 		return
 	}

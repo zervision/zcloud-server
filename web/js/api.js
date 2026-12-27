@@ -51,6 +51,14 @@ export const api = {
     return apiFetch('/api/records?' + q.toString());
   },
   playlist: (id) => apiFetch(`/api/records/${encodeURIComponent(id)}/playlist`),
+  recordEvents: ({ channel, start, end, limit }) => {
+    const q = new URLSearchParams();
+    if (channel) q.set('channel', channel);
+    if (start != null) q.set('start', String(start));
+    if (end != null) q.set('end', String(end));
+    if (limit) q.set('limit', String(limit));
+    return apiFetch('/api/records/events?' + q.toString());
+  },
   control: (body) =>
     apiFetch('/api/control', {
       method: 'POST',

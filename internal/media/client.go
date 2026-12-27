@@ -159,6 +159,89 @@ func (c *Client) RecordQuery(ctx context.Context, channel string, fromMs, toMs i
 	return out.Segments, nil
 }
 
+// RecordEventAdd 上报一条检测事件到录像事件库（boxes 为归一化目标框 JSON 数组，
+// 格式与 ai.detect 的 objs 一致：[{"cls","s","x","y","bw","bh"}]）。
+func (c *Client) RecordEventAdd(ctx context.Context, channel string, utcMs int64, score float64,
+	boxes json.RawMessage) error {
+	q := url.Values{
+		"channel": {channel},
+		"utc_ms":  {strconv.FormatInt(utcMs, 10)},
+		"score":   {strconv.FormatFloat(score, 'f', 3, 64)},
+		"boxes":   {string(boxes)},
+	}
+	_, err := c.getData(ctx, "/index/api/storage/record/event/add", q)
+	return err
+}
+
+// DetectEvent 是事件库的一条检测事件。
+type DetectEvent struct {
+	UtcMs int64           `json:"utcMs"`
+	Type  uint32          `json:"type"`
+	Score float64         `json:"score"`
+	Boxes json.RawMessage `json:"boxes"`
+}
+
+// RecordEvents 查询 [fromMs, toMs] 内的检测事件（按时间升序，最多 limit 条）。
+// truncated 为 true 表示超出 limit 被截断。
+func (c *Client) RecordEvents(ctx context.Context, channel string, fromMs, toMs int64,
+	limit int) ([]DetectEvent, bool, error) {
+	q := url.Values{
+		"start": {strconv.FormatInt(fromMs, 10)},
+		"end":   {strconv.FormatInt(toMs, 10)},
+	}
+	if channel != "" {
+		q.Set("channel", channel)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	data, err := c.getData(ctx, "/index/api/storage/record/event/query", q)
+	if err != nil {
+		return nil, false, err
+	}
+	var out struct {
+		Total     int           `json:"total"`
+		Truncated bool          `json:"truncated"`
+		Events    []DetectEvent `json:"events"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, false, fmt.Errorf("解析事件查询结果失败: %w", err)
+	}
+	return out.Events, out.Truncated, nil
+}
+
+// EventBucket 是事件时间轴汇总的一个桶：起点时刻、桶内事件数、类别位图（OR）。
+type EventBucket struct {
+	T    int64  `json:"t"`
+	N    int    `json:"n"`
+	Type uint32 `json:"type"`
+}
+
+// RecordEventSummary 把 [fromMs, toMs] 内事件按 bucketMs 分桶汇总。
+func (c *Client) RecordEventSummary(ctx context.Context, channel string, fromMs, toMs,
+	bucketMs int64) ([]EventBucket, error) {
+	q := url.Values{
+		"start":  {strconv.FormatInt(fromMs, 10)},
+		"end":    {strconv.FormatInt(toMs, 10)},
+		"bucket": {strconv.FormatInt(bucketMs, 10)},
+	}
+	if channel != "" {
+		q.Set("channel", channel)
+	}
+	data, err := c.getData(ctx, "/index/api/storage/record/event/summary", q)
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		BucketMs int64         `json:"bucketMs"`
+		Buckets  []EventBucket `json:"buckets"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, fmt.Errorf("解析事件汇总结果失败: %w", err)
+	}
+	return out.Buckets, nil
+}
+
 // MediaOnline 返回媒体引擎当前在线源集合，key 为 "app/stream"。
 func (c *Client) MediaOnline(ctx context.Context) (map[string]bool, error) {
 	data, err := c.getData(ctx, "/index/api/media/list", nil)
