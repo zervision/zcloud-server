@@ -51,6 +51,11 @@ fi
 # ── 安装 systemd unit ──
 install -m 644 "$SRC/deploy/zcloud.service" "/etc/systemd/system/$SERVICE.service"
 systemctl daemon-reload
+# 运维脚本：/opt/zcloud/deploy/zcloudctl.sh，并链接到 /usr/local/bin/zcloudctl。
+if [ -f "$SRC/deploy/zcloudctl.sh" ]; then
+  chmod +x "$SRC/deploy/zcloudctl.sh"
+  ln -sf "$ROOT/deploy/zcloudctl.sh" /usr/local/bin/zcloudctl
+fi
 
 # ── 停旧服务并切换目录 ──
 systemctl stop "$SERVICE" 2>/dev/null || true

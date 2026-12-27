@@ -30,8 +30,8 @@ cp -a web/. "$DIST/web/"
 cp conf/zcloud.toml.example conf/zms.ini.example "$DIST/conf/"
 
 # 4) 部署文件
-cp deploy/zcloud.service deploy/remote-install.sh "$DIST/deploy/"
-chmod +x "$DIST/deploy/remote-install.sh"
+cp deploy/zcloud.service deploy/remote-install.sh deploy/zcloudctl.sh "$DIST/deploy/"
+chmod +x "$DIST/deploy/remote-install.sh" "$DIST/deploy/zcloudctl.sh"
 
 # 5) 媒体引擎产物（外部收集，不入库）
 if [ "${WITH_MEDIA:-auto}" != "0" ]; then

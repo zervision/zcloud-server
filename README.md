@@ -78,6 +78,15 @@ HOST=root@<server> make deploy            # 上传到 /opt/zcloud、切换、健
 
 systemd 单元见 `deploy/zcloud.service`。
 
+运维脚本 `deploy/zcloudctl.sh`（安装后在 `/opt/zcloud/deploy/zcloudctl.sh`，并链接到 `/usr/local/bin/zcloudctl`）：
+
+```bash
+zcloudctl status                         # 服务/信令进程/媒体进程/健康检查/录像占用/录制任务
+zcloudctl start | stop | restart         # 信令 + 媒体引擎一起启停（同一 systemd 单元）
+zcloudctl clean --dry-run [--days N]     # 预览清理 N 天前的历史录像（默认取配置 retention_days）
+zcloudctl clean --days 3 --yes           # 实际清理（走引擎 record/query + record/delete）
+```
+
 ## 目录
 
 - `cmd/zcloud` 入口（serve / token / check / version）
