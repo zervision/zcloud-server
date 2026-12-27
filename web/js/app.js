@@ -163,11 +163,60 @@ function currentStream() {
     const hit = list.find((s) => streamKeyOf(s) === state.room);
     if (hit) return hit;
   }
+  /* 默认固定主码流，不跟随「哪一路正在推流」，避免每次打开随机变成上次残留的子码流 */
   return (
-    list.find((s) => s.pushing) ||
     list.find((s) => s.stream === 'main') ||
+    list.find((s) => s.stream === 'sub') ||
     list[0]
   );
+}
+
+const STREAM_LABELS = { main: '主码流', sub: '子码流' };
+
+function switchableStreams() {
+  const out = [];
+  for (const name of ['main', 'sub']) {
+    const hit = state.streams.find((s) => s.stream === name);
+    if (hit) out.push(hit);
+  }
+  return out;
+}
+
+function renderStreamSwitch() {
+  const box = $('streamSwitch');
+  if (!box) return;
+  const list = switchableStreams();
+  const cur = currentStream();
+  box.hidden = list.length < 2;
+  box.innerHTML = '';
+  for (const s of list) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'stream-btn' + (cur && cur.stream === s.stream ? ' active' : '');
+    b.textContent = STREAM_LABELS[s.stream] || s.stream;
+    b.setAttribute('role', 'tab');
+    b.setAttribute('aria-selected', String(!!cur && cur.stream === s.stream));
+    b.addEventListener('click', () => selectStream(s));
+    box.appendChild(b);
+  }
+}
+
+/** 切换码流：更新订阅目标；观看中则重新走 viewer.unsubscribe → viewer.subscribe。 */
+function selectStream(s) {
+  if (!s) return;
+  const key = streamKeyOf(s);
+  if (state.room === key) return;
+  state.room = key;
+  $('room').value = key;
+  renderStreamSwitch();
+  if (state.connectedIntent && state.viewMode === 'live') {
+    log('info', '切换码流：', STREAM_LABELS[s.stream] || key);
+    startLive();
+  } else {
+    updateDeviceStatus();
+    updatePill();
+    updateMetrics();
+  }
 }
 
 function syncRoomField() {
@@ -204,6 +253,7 @@ function applyStreamList(rawList, merge = false) {
     }
   }
   syncRoomField();
+  renderStreamSwitch();
   updateDeviceStatus();
   updateMetrics();
   // 观看中且当前通道变化/出现时自动续播。
@@ -292,6 +342,7 @@ function startLive() {
   }
   state.room = streamKeyOf(cur);
   $('room').value = state.room;
+  renderStreamSwitch();
   state.firstDetectLogged = false;
   $('metricObjects').textContent = '0';
   setStatus('ai', '等待数据', 'working');

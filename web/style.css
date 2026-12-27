@@ -217,6 +217,36 @@
     animation: pulse 1.2s infinite;
   }
 
+  .stream-switch {
+    display: inline-flex;
+    padding: 3px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: #161a22;
+    gap: 2px;
+    flex: 0 0 auto;
+  }
+
+  .stream-switch[hidden] { display: none; }
+
+  .stream-btn {
+    min-height: 28px;
+    padding: 0 12px;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+
+  .stream-btn:hover:not(.active) { color: var(--text); }
+
+  .stream-btn.active {
+    background: var(--accent);
+    color: #fff;
+  }
+
   .mode-switch {
     display: inline-flex;
     padding: 3px;

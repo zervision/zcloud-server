@@ -116,7 +116,17 @@ export class LivePlayer {
 
   /** 开始预览指定流。 */
   async start(app, stream) {
+    const prev = this.sub;
     this.stop(true);
+    /* stop(true) 只做静默本地拆除；切到另一路码流时补发旧订阅退订，
+       否则服务端仍按旧流计一个 watcher，按需推流不会停。 */
+    if (prev && (prev.app !== app || prev.stream !== stream)) {
+      try {
+        this.ws.send('viewer.unsubscribe', { app: prev.app, stream: prev.stream });
+      } catch {
+        /* 信令断开时忽略 */
+      }
+    }
     this._setMsg('连接中…');
     this._setMediaState('connecting');
     let resp;
