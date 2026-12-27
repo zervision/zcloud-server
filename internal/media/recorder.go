@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"sort"
 	"sync"
 	"time"
 
@@ -24,6 +25,27 @@ type Recorder struct {
 	format  int
 	mu      sync.Mutex
 	pushing map[string]int // channel -> 正在推该流的流数（通常为 1）
+
+	// StreamDetect 的落库节流与告警节流（仅 Hub 录制事件协程调用，无并发）。
+	lastDetect map[string]time.Time
+	lastWarn   time.Time
+}
+
+// kDetectMinInterval 检测事件落库节流：与设备侧录制事件上报同节奏（500ms 一帧，
+// 回放叠加保持窗口 800ms 与之配套）。实时的 ai.detect 转发不受此限。
+const kDetectMinInterval = 500 * time.Millisecond
+
+// kMaxEventBoxes 单条事件最多保留的目标框数（按置信度取前 N）：引擎事件库
+// boxes 上限 1280 字节，16 个框约 1KB。
+const kMaxEventBoxes = 16
+
+type detectBox struct {
+	Cls int     `json:"cls"`
+	S   float64 `json:"s"`
+	X   float64 `json:"x"`
+	Y   float64 `json:"y"`
+	Bw  float64 `json:"bw"`
+	Bh  float64 `json:"bh"`
 }
 
 // NewRecorder 构造录制管理器；format 取 FormatFMP4 等。
@@ -31,7 +53,12 @@ func NewRecorder(client *Client, format int) *Recorder {
 	if format <= 0 {
 		format = FormatFMP4
 	}
-	return &Recorder{client: client, format: format, pushing: make(map[string]int)}
+	return &Recorder{
+		client:     client,
+		format:     format,
+		pushing:    make(map[string]int),
+		lastDetect: make(map[string]time.Time),
+	}
 }
 
 var _ signaling.RecorderHook = (*Recorder)(nil)
@@ -82,6 +109,10 @@ func (r *Recorder) StreamIdle(deviceID, app, stream string) {
 // 时间轴），旧设备只有 pts_ms 时回退用它，都没有取当前时间。
 // Hub 录制事件协程串行回调，此处同步走本地 HTTP（2s 超时）。
 func (r *Recorder) StreamDetect(deviceID, app, stream string, payload json.RawMessage) {
+	now := time.Now()
+	if last, ok := r.lastDetect[stream]; ok && now.Sub(last) < kDetectMinInterval {
+		return
+	}
 	var det struct {
 		TsMs  int64           `json:"ts_ms"`
 		PtsMs int64           `json:"pts_ms"`
@@ -90,18 +121,17 @@ func (r *Recorder) StreamDetect(deviceID, app, stream string, payload json.RawMe
 	if err := json.Unmarshal(payload, &det); err != nil {
 		return
 	}
-	var objs []struct {
-		S float64 `json:"s"`
-	}
+	var objs []detectBox
 	if len(det.Objs) == 0 || json.Unmarshal(det.Objs, &objs) != nil || len(objs) == 0 {
 		return
 	}
+	r.lastDetect[stream] = now
 	ts := det.TsMs
 	if ts <= 0 {
 		ts = det.PtsMs
 	}
 	if ts <= 0 {
-		ts = time.Now().UnixMilli()
+		ts = now.UnixMilli()
 	}
 	best := 0.0
 	for _, o := range objs {
@@ -109,9 +139,22 @@ func (r *Recorder) StreamDetect(deviceID, app, stream string, payload json.RawMe
 			best = o.S
 		}
 	}
+	raw := det.Objs
+	if len(objs) > kMaxEventBoxes {
+		// 目标过多时按置信度取前 N 个重编码（保证不超过事件库 boxes 上限）。
+		sort.SliceStable(objs, func(i, j int) bool { return objs[i].S > objs[j].S })
+		trimmed, err := json.Marshal(objs[:kMaxEventBoxes])
+		if err != nil {
+			return
+		}
+		raw = trimmed
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := r.client.RecordEventAdd(ctx, stream, ts, best, det.Objs); err != nil {
-		slog.Warn("检测事件落事件库失败", "channel", stream, "device", deviceID, "err", err)
+	if err := r.client.RecordEventAdd(ctx, stream, ts, best, raw); err != nil {
+		if now.Sub(r.lastWarn) >= 5*time.Second {
+			r.lastWarn = now
+			slog.Warn("检测事件落事件库失败", "channel", stream, "device", deviceID, "err", err)
+		}
 	}
 }

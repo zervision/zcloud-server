@@ -246,15 +246,23 @@
 
   .replay-bar {
     display: flex;
-    align-items: center;
-    gap: 10px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
     min-height: 50px;
-    padding: 8px 14px;
+    padding: 8px 14px 10px;
     border-bottom: 1px solid var(--line);
     background: #191d26;
   }
 
   .replay-bar.hidden { display: none; }
+
+  .replay-bar-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
 
   .replay-bar label {
     color: var(--muted);
@@ -283,40 +291,110 @@
     white-space: nowrap;
   }
 
-  /* 回放事件时间轴：色条 = 有 AI 事件的时段（颜色按类别），白线 = 播放进度 */
-  .replay-timeline {
+  /* 回放日期时间轴（参考 CS 客户端）：刻度 + 录像段（红色=有事件）+ 事件刻线 + 进度线 */
+  .replay-ruler {
     position: relative;
-    flex: 1 1 90px;
-    min-width: 72px;
-    height: 14px;
+    height: 42px;
     border: 1px solid var(--line-strong);
-    border-radius: 7px;
+    border-radius: 10px;
     background: var(--surface-2);
     overflow: hidden;
+    user-select: none;
+    touch-action: none;
+    cursor: crosshair;
   }
 
-  .replay-timeline.hidden { display: none; }
+  .replay-ruler.hidden { display: none; }
 
-  .replay-timeline .evt-seg {
+  .ruler-ticks {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 18px;
+    pointer-events: none;
+  }
+
+  .ruler-tick {
     position: absolute;
     top: 0;
     bottom: 0;
-    min-width: 3px;
+    width: 1px;
+    background: rgba(255, 255, 255, .13);
+  }
+
+  .ruler-tick-label {
+    position: absolute;
+    top: 2px;
+    left: 4px;
+    color: var(--faint);
+    font-size: 10px;
+    line-height: 14px;
+    white-space: nowrap;
+  }
+
+  .ruler-tick-label.edge-end {
+    left: auto;
+    right: 4px;
+  }
+
+  .ruler-track {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 6px;
+    height: 16px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, .05);
+  }
+
+  .ruler-clip {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    min-width: 2px;
     border-radius: 3px;
-    opacity: .85;
+    background: #3d8bfd;
+    opacity: .88;
     cursor: pointer;
   }
 
-  .replay-timeline .evt-seg:hover { opacity: 1; }
+  .ruler-clip:hover { opacity: 1; }
 
-  .replay-timeline .evt-playhead {
+  .ruler-clip.has-events {
+    background: #ef5b5b;
+    box-shadow: 0 0 6px rgba(239, 91, 91, .55);
+  }
+
+  .ruler-evt {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    min-width: 2px;
+    border-radius: 1px;
+    background: #ffd84d;
+    opacity: .95;
+    pointer-events: none;
+  }
+
+  .ruler-head {
     position: absolute;
     top: 0;
     bottom: 0;
     width: 2px;
     background: #fff;
-    box-shadow: 0 0 4px rgba(255, 255, 255, .7);
+    box-shadow: 0 0 4px rgba(255, 255, 255, .85);
     pointer-events: none;
+  }
+
+  .ruler-head::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: -5px;
+    border-left: 6px solid transparent;
+    border-right: 6px solid transparent;
+    border-top: 7px solid #fff;
   }
 
   .replay-event-info {

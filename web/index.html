@@ -54,12 +54,14 @@
         </div>
 
         <div id="replayBar" class="replay-bar hidden">
-          <label for="replayDay">日期</label>
-          <select id="replayDay"></select>
-          <span id="replayStatus" class="replay-status">选择日期后播放</span>
-          <div id="replayTimeline" class="replay-timeline hidden" aria-label="事件时间轴"
-               title="色条为有 AI 事件的时段，点击可跳转"></div>
-          <span id="replayEventInfo" class="replay-event-info"></span>
+          <div class="replay-bar-row">
+            <label for="replayDay">日期</label>
+            <select id="replayDay"></select>
+            <span id="replayStatus" class="replay-status">选择日期后播放</span>
+            <span id="replayEventInfo" class="replay-event-info"></span>
+          </div>
+          <div id="replayTimeline" class="replay-ruler hidden" aria-label="录像时间轴"
+               title="滚轮缩放，按住拖动平移，点击录像段跳到对应时刻（红色=有事件）"></div>
         </div>
 
         <div id="stage" class="stage">

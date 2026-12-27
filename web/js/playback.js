@@ -7,7 +7,8 @@
 // AI 事件融合（卷四）：录制期间检测帧已入事件库，回放时按
 //   utc = clip.startMs + video.currentTime * 1000
 // 把事件时间映射到画面 —— canvas 叠加目标框（与实时页同款归一化坐标/配色），
-// 时间轴色条标出有事件的时段（可点击跳转），日期下拉标出有事件的段数。
+// 日期时间轴（参考 CS 客户端）带时间刻度：蓝色块=录像段、红色块=有事件的段、
+// 黄线=当前段内的事件时刻；滚轮缩放、拖动平移、点击跳到任意时刻/段。
 
 import { api, getToken } from './api.js';
 import { fmtClock, fmtDate } from './ui.js';
@@ -17,6 +18,10 @@ const MAX_BACK_DAYS = 6;
 const BOX_HOLD_MS = 800;
 // 时间轴相邻事件合并为同一色条的间隔（避免密集目标画成碎点）。
 const SEG_GAP_MS = 1500;
+// 时间轴最小可视跨度（放大上限 1 分钟）与刻度候选步长。
+const MIN_VIEW_SPAN_MS = 60000;
+const TICK_STEPS = [1000, 2000, 5000, 10000, 15000, 30000, 60000, 120000, 300000,
+  600000, 900000, 1800000, 3600000, 7200000, 10800000, 21600000, 43200000];
 const CLS_COLORS = ['#2ecc71', '#3d8bfd', '#f1c40f', '#e74c3c', '#9b59b6', '#1abc9c'];
 // 事件类别位图（与存储/接口一致）：1=人 2=车 4=宠物 8=其它
 const EVT_PERSON = 1, EVT_VEHICLE = 2, EVT_PET = 4, EVT_OTHER = 8;
@@ -61,7 +66,13 @@ export class PlaybackController {
     this.clip = null;      // 当前回放的录像段（startMs/endMs）
     this.events = [];      // 按 ts 升序的检测事件 [{ts,type,score,objs}]
     this.rafId = 0;
-    this.playhead = null;
+    this.pendingOffset = 0; // 跳段起播偏移（秒）
+    // 日期时间轴可视窗口（UTC 毫秒）
+    this.dayStartMs = 0;
+    this.dayEndMs = 0;
+    this.viewStart = 0;
+    this.viewEnd = 0;
+    this.rulerEls = null;
 
     this.daySelect.addEventListener('change', () => {
       if (this.fillingDays) return;
@@ -73,11 +84,42 @@ export class PlaybackController {
       if (this.active) this.video.play().catch(() => {});
     });
     if (this.timelineEl) {
-      this.timelineEl.addEventListener('click', (ev) => {
-        const seg = ev.target && ev.target.closest ? ev.target.closest('.evt-seg') : null;
-        if (!seg || !this.clip) return;
-        const ts = Number(seg.dataset.ms);
-        if (Number.isFinite(ts)) this._seekTo(ts);
+      // 滚轮缩放（围绕光标时刻）；按住拖动平移；单击跳到任意录像段/时刻。
+      this.timelineEl.addEventListener('wheel', (ev) => {
+        if (!this.active) return;
+        ev.preventDefault();
+        this._zoomRuler(ev);
+      }, { passive: false });
+      let drag = null;
+      this.timelineEl.addEventListener('pointerdown', (ev) => {
+        if (!this.active) return;
+        drag = { x: ev.clientX, viewStart: this.viewStart, viewEnd: this.viewEnd, moved: false };
+        try {
+          this.timelineEl.setPointerCapture(ev.pointerId);
+        } catch {
+          /* ignore */
+        }
+      });
+      this.timelineEl.addEventListener('pointermove', (ev) => {
+        if (!drag || !this.active) return;
+        const dx = ev.clientX - drag.x;
+        if (Math.abs(dx) > 3) drag.moved = true;
+        if (drag.moved && drag.viewEnd > drag.viewStart) {
+          const rect = this.timelineEl.getBoundingClientRect();
+          const span = drag.viewEnd - drag.viewStart;
+          const delta = -(dx / Math.max(1, rect.width)) * span;
+          this._setRulerView(drag.viewStart + delta, drag.viewStart + delta + span);
+        }
+      });
+      const finish = (ev) => {
+        if (!drag) return;
+        const d = drag;
+        drag = null;
+        if (!d.moved) this._handleRulerClick(ev.clientX);
+      };
+      this.timelineEl.addEventListener('pointerup', finish);
+      this.timelineEl.addEventListener('pointercancel', () => {
+        drag = null;
       });
     }
   }
@@ -104,6 +146,11 @@ export class PlaybackController {
     this.onPlaying(false);
     this.clips = [];
     this.clipIndex = 0;
+    this.dayStartMs = 0;
+    this.dayEndMs = 0;
+    this.viewStart = 0;
+    this.viewEnd = 0;
+    this.pendingOffset = 0;
     this._clearOverlay();
     this._setStatus('选择日期后播放');
     this.onEmpty(null);
@@ -207,6 +254,7 @@ export class PlaybackController {
     this._clearOverlay();
     this.clips = this.byDate.get(day) || [];
     this.clipIndex = 0;
+    this._setDayRange(day);
     if (!this.clips.length) {
       this.active = false;
       this._setStatus('当天没有可回放的录像');
@@ -214,8 +262,21 @@ export class PlaybackController {
       return;
     }
     this.active = true;
+    this._resetRulerView();
     this._startDraw();
-    await this._playClip(0, token);
+    // 默认从当天最近一段开始（便于直接看“现在的录像”）；其他段在时间轴上点击选择。
+    await this._playClip(this.clips.length - 1, token);
+  }
+
+  _setDayRange(day) {
+    const parts = String(day || '').split('-').map(Number);
+    const y = parts[0] || 1970;
+    const m = parts[1] || 1;
+    const d = parts[2] || 1;
+    const start = new Date(y, m - 1, d).getTime();
+    const end = new Date(y, m - 1, d + 1).getTime();
+    this.dayStartMs = start;
+    this.dayEndMs = end > start ? end : start + 86400000;
   }
 
   async _playClip(index, token) {
@@ -230,10 +291,12 @@ export class PlaybackController {
     this.clipIndex = index;
     const clip = this.clips[index];
     const total = this.clips.length;
+    const startOffset = this.pendingOffset > 0 ? this.pendingOffset : 0;
+    this.pendingOffset = 0;
     this._destroyHls(false);
     this._clearOverlay();
     this.clip = clip;
-    this._renderTimeline();
+    this._renderRuler();
     this._setEventInfo();
     this._setStatus(`正在加载第 ${index + 1}/${total} 段…`);
     this.onEmpty('正在加载录像…');
@@ -255,6 +318,15 @@ export class PlaybackController {
     if (!window.Hls || !window.Hls.isSupported()) {
       if (this.video.canPlayType('application/vnd.apple.mpegurl')) {
         this.video.muted = true;
+        if (startOffset > 0) {
+          this.video.addEventListener('loadedmetadata', () => {
+            try {
+              this.video.currentTime = startOffset;
+            } catch {
+              /* ignore */
+            }
+          }, { once: true });
+        }
         this.video.src = info.url;
         this.video.play().catch(() => {});
         this._setStatus(`播放中 · 第 ${index + 1}/${total} 段`);
@@ -287,6 +359,13 @@ export class PlaybackController {
       if (token !== this.token) return;
       this.video.muted = true;
       this.video.playbackRate = 1;
+      if (startOffset > 0) {
+        try {
+          this.video.currentTime = startOffset;
+        } catch {
+          /* ignore */
+        }
+      }
       this.video.play().catch((error) => {
         this.onLog('warn', '回放自动播放被拦截：', error);
         this._setStatus('点画面开始播放');
@@ -343,14 +422,14 @@ export class PlaybackController {
     this.events = (events || [])
       .filter((e) => e && typeof e.ts === 'number')
       .sort((a, b) => a.ts - b.ts);
-    this._renderTimeline();
+    this._renderRuler();
     this._setEventInfo();
   }
 
   _clearOverlay() {
     this.events = [];
     this.clip = null;
-    this.playhead = null;
+    this.rulerEls = null;
     if (this.timelineEl) {
       this.timelineEl.replaceChildren();
       this.timelineEl.classList.add('hidden');
@@ -415,47 +494,190 @@ export class PlaybackController {
     el.classList.add('has-events');
   }
 
-  _renderTimeline() {
+  // ── 日期时间轴（刻度 + 录像段 + 事件标记 + 缩放/拖动/点击跳转） ──────────
+
+  _pickTickStep(span) {
+    for (const s of TICK_STEPS) {
+      if (span / s <= 10) return s;
+    }
+    return TICK_STEPS[TICK_STEPS.length - 1];
+  }
+
+  _resetRulerView() {
+    if (!this.clips.length || this.dayEndMs <= this.dayStartMs) {
+      this.viewStart = this.dayStartMs || 0;
+      this.viewEnd = this.dayEndMs || 0;
+      this._renderRuler();
+      return;
+    }
+    const first = this.clips[0].startMs;
+    const last = this.clips[this.clips.length - 1].endMs;
+    const span = Math.max(MIN_VIEW_SPAN_MS, last - first);
+    const pad = span * 0.04;
+    this._setRulerView(first - pad, last + pad);
+  }
+
+  _setRulerView(start, end) {
+    if (!this.dayStartMs || !this.dayEndMs) return;
+    const full = this.dayEndMs - this.dayStartMs;
+    const span = Math.min(full, Math.max(MIN_VIEW_SPAN_MS, end - start));
+    let s = start;
+    if (s < this.dayStartMs) s = this.dayStartMs;
+    if (s + span > this.dayEndMs) s = this.dayEndMs - span;
+    if (s < this.dayStartMs) s = this.dayStartMs;
+    this.viewStart = s;
+    this.viewEnd = s + span;
+    this._renderRuler();
+  }
+
+  _zoomRuler(ev) {
+    if (!this.dayStartMs || !this.dayEndMs || this.viewEnd <= this.viewStart) return;
+    const el = (this.rulerEls && this.rulerEls.track) || this.timelineEl;
+    const rect = el.getBoundingClientRect();
+    if (!rect.width) return;
+    const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    const anchor = this.viewStart + ratio * (this.viewEnd - this.viewStart);
+    const factor = ev.deltaY > 0 ? 1.3 : 1 / 1.3;
+    const span = (this.viewEnd - this.viewStart) * factor;
+    const start = anchor - ratio * span;
+    this._setRulerView(start, start + span);
+  }
+
+  _eventRuns() {
+    const runs = [];
+    for (const e of this.events) {
+      const last = runs[runs.length - 1];
+      if (last && e.ts - last.end <= SEG_GAP_MS) {
+        last.end = e.ts;
+        last.type |= e.type | 0;
+      } else {
+        runs.push({ start: e.ts, end: e.ts, type: e.type | 0 });
+      }
+    }
+    return runs;
+  }
+
+  _renderRuler() {
     const el = this.timelineEl;
     if (!el) return;
     el.replaceChildren();
-    this.playhead = null;
-    const clip = this.clip;
-    if (!clip || clip.endMs <= clip.startMs) {
+    this.rulerEls = null;
+    if (!this.clips.length || !this.dayStartMs || !this.dayEndMs ||
+      this.viewEnd <= this.viewStart) {
       el.classList.add('hidden');
       return;
     }
     el.classList.remove('hidden');
-    const span = clip.endMs - clip.startMs;
-    // 相邻事件（间隔 <= SEG_GAP_MS）合并为一个色条；类别位取并集。
-    const segs = [];
-    for (const e of this.events) {
-      const last = segs[segs.length - 1];
-      if (last && e.ts - last.start <= SEG_GAP_MS) {
-        last.end = e.ts;
-        last.type |= e.type | 0;
-      } else {
-        segs.push({ start: e.ts, end: e.ts, type: e.type | 0 });
-      }
+    const vs = this.viewStart;
+    const ve = this.viewEnd;
+    const span = ve - vs;
+    const pct = (ms) => ((ms - vs) / span) * 100;
+
+    // 刻度行：按可见跨度自适应步长，时间标签对齐本地日界（00:00 起）。
+    const ticks = document.createElement('div');
+    ticks.className = 'ruler-ticks';
+    const step = this._pickTickStep(span);
+    const dayStart = this.dayStartMs;
+    const firstTick = dayStart + Math.ceil((vs - dayStart) / step) * step;
+    for (let t = firstTick; t <= ve; t += step) {
+      const p = pct(t);
+      const tick = document.createElement('div');
+      tick.className = 'ruler-tick';
+      tick.style.left = `${p}%`;
+      const label = document.createElement('span');
+      label.className = 'ruler-tick-label';
+      label.textContent = step >= 60000 ? fmtClock(t).slice(0, 5) : fmtClock(t);
+      if (p > 90) label.classList.add('edge-end');
+      tick.appendChild(label);
+      ticks.appendChild(tick);
     }
-    for (const s of segs) {
-      const div = document.createElement('div');
-      div.className = 'evt-seg';
-      const left = Math.max(0, Math.min(100, ((s.start - clip.startMs) / span) * 100));
-      const width = Math.max(0.6, Math.min(100 - left, ((s.end - s.start) / span) * 100));
-      div.style.left = `${left}%`;
-      div.style.width = `${width}%`;
-      div.style.background = this._typeColor(s.type);
-      div.dataset.ms = String(s.start);
-      const label = this._typeNames(s.type);
-      div.title = `事件 ${fmtClock(s.start)}${label ? ' · ' + label : ''}（点击跳转）`;
-      el.appendChild(div);
+
+    // 录像段轨道：蓝块=普通录像段，红块=有事件的段；点击跳转。
+    const track = document.createElement('div');
+    track.className = 'ruler-track';
+    for (const clip of this.clips) {
+      if (clip.endMs <= vs || clip.startMs >= ve) continue;
+      const a = Math.max(clip.startMs, vs);
+      const b = Math.min(clip.endMs, ve);
+      const d = document.createElement('div');
+      d.className = 'ruler-clip' + (clip.hasEvents ? ' has-events' : '');
+      d.style.left = `${pct(a)}%`;
+      d.style.width = `${Math.max(pct(b) - pct(a), 0.1)}%`;
+      const names = clip.hasEvents ? this._typeNames(clip.eventTypes | 0) : '';
+      d.title = `${fmtClock(clip.startMs)}–${fmtClock(clip.endMs)} · ${
+        clip.hasEvents ? `有事件 ${clip.eventCount || ''}${names ? ' · ' + names : ''}` : '无事件'
+      }（点击跳转）`;
+      track.appendChild(d);
     }
+
+    // 当前段已加载事件的时刻标记（黄线叠在红块上，放大后可见）。
+    for (const r of this._eventRuns()) {
+      if (r.end < vs || r.start > ve) continue;
+      const a = Math.max(r.start, vs);
+      const b = Math.min(r.end, ve);
+      const m = document.createElement('div');
+      m.className = 'ruler-evt';
+      m.style.left = `${pct(a)}%`;
+      m.style.width = `${Math.max(pct(b) - pct(a), 0.05)}%`;
+      const names = this._typeNames(r.type);
+      m.title = `事件 ${fmtClock(r.start)}${names ? ' · ' + names : ''}`;
+      track.appendChild(m);
+    }
+
     const head = document.createElement('div');
-    head.className = 'evt-playhead';
-    head.style.left = '0%';
+    head.className = 'ruler-head';
+    head.style.display = 'none';
+
+    el.appendChild(ticks);
+    el.appendChild(track);
     el.appendChild(head);
-    this.playhead = head;
+    this.rulerEls = { el, track, head };
+    this._updatePlayhead();
+  }
+
+  _updatePlayhead() {
+    const head = this.rulerEls && this.rulerEls.head;
+    if (!head) return;
+    if (!this.clip || this.viewEnd <= this.viewStart) {
+      head.style.display = 'none';
+      return;
+    }
+    const t = this.clip.startMs + (this.video.currentTime || 0) * 1000;
+    if (t < this.viewStart || t > this.viewEnd) {
+      head.style.display = 'none';
+      return;
+    }
+    const p = ((t - this.viewStart) / (this.viewEnd - this.viewStart)) * 100;
+    head.style.display = '';
+    head.style.left = `${p}%`;
+  }
+
+  _handleRulerClick(clientX) {
+    if (!this.clips.length || this.viewEnd <= this.viewStart) return;
+    const el = (this.rulerEls && this.rulerEls.track) || this.timelineEl;
+    const rect = el.getBoundingClientRect();
+    if (!rect.width) return;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const ms = this.viewStart + ratio * (this.viewEnd - this.viewStart);
+    const clip = this.clips.find((c) => ms >= c.startMs && ms <= c.endMs);
+    if (!clip) return;
+    if (this.clip && clip.id === this.clip.id) {
+      this._seekTo(ms);
+      return;
+    }
+    this._jumpTo(clip, ms);
+  }
+
+  async _jumpTo(clip, ms) {
+    const idx = this.clips.indexOf(clip);
+    if (idx < 0) return;
+    const token = ++this.token;
+    this._destroyHls(false);
+    this._clearOverlay();
+    this.active = true;
+    this._startDraw();
+    this.pendingOffset = Math.max(0, (ms - clip.startMs) / 1000);
+    await this._playClip(idx, token);
   }
 
   _seekTo(ts) {
@@ -485,12 +707,8 @@ export class PlaybackController {
 
   _draw() {
     const clip = this.clip;
-    // 时间轴播放进度白线（无事件也更新）。
-    if (clip && this.playhead && clip.endMs > clip.startMs) {
-      const span = clip.endMs - clip.startMs;
-      const ratio = Math.max(0, Math.min(1, ((this.video.currentTime || 0) * 1000) / span));
-      this.playhead.style.left = `${ratio * 100}%`;
-    }
+    // 时间轴播放进度线（无事件也更新）。
+    this._updatePlayhead();
     const canvas = this.canvas;
     if (!canvas) return;
     const cw = canvas.clientWidth;
