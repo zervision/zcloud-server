@@ -282,6 +282,10 @@ func TestDeviceViewerOnDemandFlow(t *testing.T) {
 
 	// 开启 AI 订阅：设备应收到 ai.subscribe enabled=true。
 	viewer.send(TypeAISubscribe, "a1", "", map[string]any{"app": "live", "stream": "main", "enabled": true})
+	// 同连接再发一条 stream.list 并等应答：保证 ai.subscribe 已被处理（录制中
+	// 推流就绪时已下发过 ai.subscribe，单靠 dev.waitType 会拿到旧消息）。
+	viewer.send(TypeViewerList, "l2", "", map[string]any{})
+	viewer.waitType(TypeStreamList, time.Second)
 	aiSub := dev.waitType(TypeAISubscribe, time.Second)
 	if !PayloadBool(aiSub.Payload, "enabled", false) {
 		t.Fatalf("ai.subscribe enabled should be true: %s", aiSub.Payload)

@@ -238,6 +238,7 @@ func (h *Hub) onStreamStarted(c *conn, m *Message) {
 		if !h.shouldKeepPushingLocked(st) {
 			st.idleDeadline = time.Now().Add(h.opts.IdleStopTimeout)
 		}
+		st.detectSeen = false
 		h.notifyStreamState(st, "pushing", "")
 		h.emitEvent(streamEvent{pushing: true, deviceID: c.deviceID, app: st.app, stream: st.stream})
 		/* 推流就绪即录制：无 AI 观看者时也要让设备开始检测（事件落库）。 */
@@ -295,6 +296,11 @@ func (h *Hub) onAIDetect(c *conn, m *Message) {
 		return
 	}
 	if recording {
+		if !st.detectSeen {
+			st.detectSeen = true
+			slog.Info("收到设备检测帧", "app", st.app, "stream", st.stream,
+				"device", c.deviceID, "bytes", len(m.Payload))
+		}
 		/* 录制中：检测帧异步入录像事件库（录制事件协程串行写，不阻塞信令读循环）。 */
 		h.emitDetect(c.deviceID, st.app, st.stream, m.Payload)
 	}

@@ -133,9 +133,10 @@ type streamSlot struct {
 	video  string
 	audio  string
 
-	aiCapable bool
-	state     StreamState
-	aiSent    bool
+	aiCapable  bool
+	state      StreamState
+	aiSent     bool
+	detectSeen bool // 本轮推流是否已收到过检测帧（仅用于首帧日志）
 
 	idleDeadline  time.Time
 	startDeadline time.Time
@@ -728,6 +729,8 @@ func (h *Hub) streamSyncAI(st *streamSlot) {
 		return
 	}
 	st.aiSent = want
+	slog.Info("下发 AI 检测开关", "app", st.app, "stream", st.stream, "enabled", want,
+		"device", st.dev.deviceID)
 	h.send(st.dev, TypeAISubscribe, "", "", struct {
 		Stream  string `json:"stream"`
 		Enabled bool   `json:"enabled"`
